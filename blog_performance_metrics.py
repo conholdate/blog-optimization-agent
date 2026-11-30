@@ -33,6 +33,7 @@ Usage:
 
 import argparse
 import csv
+import json
 import os
 import re
 import sys
@@ -147,7 +148,21 @@ class SearchConsole:
         import searchconsole  # imported lazily so tests don't need Google libs
 
         if os.path.exists("credentials.json"):
-            self.account = searchconsole.authenticate(credentials="credentials.json")
+            with open("credentials.json", encoding="utf-8") as f:
+                data = json.load(f)
+            if "id_token" in data:
+                self.account = searchconsole.authenticate(credentials=data)
+            else:
+                # google-auth "authorized_user" JSON (no id_token), which
+                # searchconsole.authenticate cannot parse.
+                from google.oauth2.credentials import Credentials
+                from googleapiclient.discovery import build
+                from searchconsole.account import Account
+                from searchconsole.auth import OAuth2Credentials
+
+                creds = Credentials.from_authorized_user_info(data, scopes=data.get("scopes"))
+                service = build("searchconsole", "v1", credentials=creds, cache_discovery=False)
+                self.account = Account(service, OAuth2Credentials(creds))
         else:
             self.account = searchconsole.authenticate(client_config="client_secret.json")
             self.account.serialize_credentials("credentials.json")
