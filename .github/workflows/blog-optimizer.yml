@@ -35,6 +35,10 @@ on:
           - "90"
           - "180"
           - "270"
+      ignore_halts:
+        description: "Ignore brand halts (config/brand_halts.json) for this run"
+        type: boolean
+        default: false
       run_conholdate:
         description: "Run conholdate"
         type: boolean
@@ -107,43 +111,62 @@ jobs:
             input_name: run_groupdocs_cloud
 
     steps:
+      # Checked out first so the halt check below can read config/brand_halts.json.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Decide whether to run this brand
         id: select
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "run_this=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            value="true"
+          else
+            case "${{ matrix.input_name }}" in
+              run_conholdate)
+                value="${{ inputs.run_conholdate }}"
+                ;;
+              run_conholdate_cloud)
+                value="${{ inputs.run_conholdate_cloud }}"
+                ;;
+              run_aspose)
+                value="${{ inputs.run_aspose }}"
+                ;;
+              run_aspose_cloud)
+                value="${{ inputs.run_aspose_cloud }}"
+                ;;
+              # run_groupdocs)
+              #   value="${{ inputs.run_groupdocs }}"
+              #   ;;
+              run_groupdocs_cloud)
+                value="${{ inputs.run_groupdocs_cloud }}"
+                ;;
+              *)
+                value="false"
+                ;;
+            esac
           fi
 
-          case "${{ matrix.input_name }}" in
-            run_conholdate)
-              value="${{ inputs.run_conholdate }}"
-              ;;
-            run_conholdate_cloud)
-              value="${{ inputs.run_conholdate_cloud }}"
-              ;;
-            run_aspose)
-              value="${{ inputs.run_aspose }}"
-              ;;
-            run_aspose_cloud)
-              value="${{ inputs.run_aspose_cloud }}"
-              ;;
-            # run_groupdocs)
-            #   value="${{ inputs.run_groupdocs }}"
-            #   ;;
-            run_groupdocs_cloud)
-              value="${{ inputs.run_groupdocs_cloud }}"
-              ;;
-            *)
-              value="false"
-              ;;
-          esac
+          # Honour halts from config/brand_halts.json (set via the
+          # "Halt / Resume Brand Optimization" workflow) unless overridden.
+          if [ "$value" = "true" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.ignore_halts }}" = "true" ]; then
+              echo "ignore_halts is set; skipping halt check for ${{ matrix.brand }}."
+            else
+              # Exit codes: 0 = not halted, 10 = halted, anything else = error (fails the job).
+              set +e
+              python3 brand_halts.py check --brand "${{ matrix.brand }}"
+              status=$?
+              set -e
+              if [ "$status" -eq 10 ]; then
+                value="false"
+              elif [ "$status" -ne 0 ]; then
+                echo "Halt check failed for ${{ matrix.brand }} (exit $status)."
+                exit "$status"
+              fi
+            fi
+          fi
 
           echo "run_this=${value}" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        if: ${{ steps.select.outputs.run_this == 'true' }}
-        uses: actions/checkout@v4
 
       - name: Set up Python
         if: ${{ steps.select.outputs.run_this == 'true' }}
@@ -158,7 +181,7 @@ jobs:
           python -m pip install -r requirements.txt pandas
 
       - name: Random delay (jitter the daily run)
-        if: ${{ github.event_name == 'schedule' || inputs.skip_jitter == false }}
+        if: ${{ steps.select.outputs.run_this == 'true' && (github.event_name == 'schedule' || inputs.skip_jitter == false) }}
         run: |
           delay=$(( RANDOM % 3600 ))
           echo "Sleeping for ${delay}s to randomize today's start time..."
