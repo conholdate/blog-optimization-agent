@@ -1,0 +1,92 @@
+name: Halt / Resume Brand Optimization
+
+# Halts the Daily Blog Optimizer for one brand for a number of days by
+# updating config/brand_halts.json. The halt lifts itself on the resume date.
+# Enter 0 days to resume a brand immediately.
+
+on:
+  workflow_dispatch:
+    inputs:
+      brand:
+        description: "Brand to halt or resume"
+        type: choice
+        required: true
+        options:
+          - aspose
+          - aspose-cloud
+          - conholdate
+          - conholdate-cloud
+          - groupdocs
+          - groupdocs-cloud
+      days:
+        description: "Days to halt optimization (0 = resume now)"
+        type: string
+        required: true
+        default: "7"
+      reason:
+        description: "Reason for the halt (required unless days is 0)"
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: brand-halts
+  cancel-in-progress: false
+
+jobs:
+  update-halt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Update halt file
+        env:
+          BRAND: ${{ inputs.brand }}
+          DAYS: ${{ inputs.days }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          python brand_halts.py set --brand "$BRAND" --days "$DAYS" --reason "$REASON"
+          echo "Current halts:"
+          cat config/brand_halts.json
+
+      - name: Commit and push halt file
+        env:
+          BRAND: ${{ inputs.brand }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+
+          git add config/brand_halts.json
+          if git diff --cached --quiet; then
+            echo "No change to config/brand_halts.json."
+            exit 0
+          fi
+
+          if [ "$DAYS" -eq 0 ] 2>/dev/null; then
+            message="Resume optimization for ${BRAND}"
+          else
+            message="Halt optimization for ${BRAND} (${DAYS} days)"
+          fi
+          git commit -m "$message (requested by ${GITHUB_ACTOR})"
+
+          for i in 1 2 3; do
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "Failed to push halt update after retries."
+          exit 1
