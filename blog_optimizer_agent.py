@@ -1970,8 +1970,15 @@ def extract_blog_urls_from_csv(file_path: str, brand: str = None):
             if not url_column and reader.fieldnames:
                 url_column = reader.fieldnames[0]
 
+            # Rows with manual instructions belong to blog_enhancer_agent.py.
+            instructions_column = next(
+                (col for col in (reader.fieldnames or []) if col and col.strip().lower() == "instructions"),
+                None,
+            )
+
             urls_processed = 0
             urls_filtered = 0
+            urls_with_instructions = 0
 
             for row in reader:
                 if url_column and url_column in row:
@@ -1979,6 +1986,10 @@ def extract_blog_urls_from_csv(file_path: str, brand: str = None):
                     urls_processed += 1
 
                     if not url:
+                        continue
+
+                    if instructions_column and (row.get(instructions_column) or "").strip():
+                        urls_with_instructions += 1
                         continue
 
                     # Skip if URL contains any of these patterns
@@ -2021,6 +2032,8 @@ def extract_blog_urls_from_csv(file_path: str, brand: str = None):
 
         print(f"  Processed {urls_processed} URLs from CSV")
         print(f"  Filtered out {urls_filtered} URLs")
+        if urls_with_instructions:
+            print(f"  Left {urls_with_instructions} URL(s) with manual instructions to blog_enhancer_agent.py")
         print(f"  Found {len(unique_blog_urls)} unique blog URLs (after filtering)")
 
         return unique_blog_urls
