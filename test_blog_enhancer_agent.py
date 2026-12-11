@@ -7,8 +7,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-# blog_optimizer_agent.py reads its API key at import time.
-os.environ.setdefault("PROFESSIONALIZE_API_KEY_OPTIMIZER", "test-key")
+# blog_optimizer_agent.py reads its keys and endpoints at import time (and loads
+# .env without overriding variables that are already set). Set the same fake
+# values as test_blog_optimizer_agent.py, so real keys from a local .env are
+# never used and the result doesn't depend on which test module loads first.
+os.environ["PROFESSIONALIZE_API_KEY_OPTIMIZER"] = "test-key"
+os.environ["AGENT_METRICS_API_KEY"] = "test-metrics-key"
+os.environ["BLOGS_TEAM_TOKEN"] = "test-blogs-team-token"
+os.environ["BLOGS_TEAM_WEB_APP_URL"] = "https://example.com/blogs-team-web-app"
+os.environ["BLOG_OPTIMIZATION_LOG_WEB_APP_URL"] = "https://example.com/optimization-log-web-app"
+os.environ["BLOG_OPTIMIZATION_LOG_WEB_APP_SECRET"] = "test-optimization-log-secret"
 
 import blog_enhancer_agent as agent
 import blog_optimizer_agent as opt
@@ -167,7 +175,7 @@ class EndToEndTests(unittest.TestCase):
         )
         return post_dir / "index.md", csv_path
 
-    def _run(self, tmp, csv_path, rewrite_fn, dry_run=False):
+    def _run(self, tmp, csv_path, rewrite_fn, dry_run=False, extra_args=()):
         triage = json.dumps({"instructions": [
             {"index": 1, "decision": "skip", "apply_text": "", "reason": "code only"},
             {"index": 2, "decision": "apply", "apply_text": "Add Prerequisites subsection", "reason": "prose"},
@@ -180,7 +188,7 @@ class EndToEndTests(unittest.TestCase):
             return fake_response(rewrite_fn(kwargs["messages"][1]["content"]))
 
         args = agent.parse_args(["--sourcepath", str(Path(tmp) / "blog"), "--brand", "aspose-cloud"]
-                                + (["--dry-run"] if dry_run else []))
+                                + (["--dry-run"] if dry_run else []) + list(extra_args))
         brand_cfg = dict(opt.BRAND_CONFIG["aspose-cloud"], csv_file=str(csv_path))
         with patch.object(opt, "LOG_DIR", str(Path(tmp) / "logs")), \
              patch.dict(opt.BRAND_CONFIG, {"aspose-cloud": brand_cfg}), \
@@ -251,6 +259,90 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(md.read_text(encoding="utf-8"), POST)
             self.assertFalse((Path(tmp) / "logs" / "aspose-cloud").exists() and
                              (Path(tmp) / "logs" / "aspose-cloud" / "blog_aspose_cloud_enhancer.csv").exists())
+
+
+class DailyLimitTests(unittest.TestCase):
+    """The daily limit is shared by all brands and counts only posts actually edited."""
+
+    POST_URLS = [f"https://blog.aspose.cloud/3d/post-{i}/" for i in range(1, 6)]
+
+    def _setup(self, tmp, prior_rows=()):
+        blog = Path(tmp) / "blog" / "content" / "Aspose.Cloud" / "3d"
+        lines = ["page,Recommended Action,instructions"]
+        for i, url in enumerate(self.POST_URLS, 1):
+            d = blog / f"post-{i}"
+            d.mkdir(parents=True)
+            (d / "index.md").write_text(POST.replace("/3d/fbx-to-obj-in-csharp/", f"/3d/post-{i}/"), encoding="utf-8")
+            lines.append(f'{url},,"Add a Prerequisites subsection."')
+        csv_path = Path(tmp) / "aspose-cloud.csv"
+        csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # Enhancer logs of other brands (e.g. groupdocs-cloud) count toward the same limit.
+        for brand, rows in prior_rows:
+            log = Path(tmp) / "logs" / brand / f"blog_{brand.replace('-', '_')}_enhancer.csv"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("url,status,applied_on\n" + "".join(f"{u},{s},{d}\n" for u, s, d in rows), encoding="utf-8")
+        return csv_path
+
+    def _run(self, tmp, csv_path, extra_args=(), rewrite=None):
+        triage = json.dumps({"instructions": [
+            {"index": 1, "decision": "apply", "apply_text": "Add Prerequisites", "reason": "prose"}]})
+        calls = {"rewrite": 0}
+
+        async def fake_create(**kwargs):
+            if kwargs["messages"][0]["content"] == agent.TRIAGE_SYSTEM:
+                return fake_response(triage)
+            calls["rewrite"] += 1
+            post = EndToEndTests._masked_post(kwargs["messages"][1]["content"])
+            return fake_response(rewrite(post) if rewrite else post.replace(
+                "## Installation", "## Prerequisites\n\n- .NET 6\n\n## Installation"))
+
+        args = agent.parse_args(["--sourcepath", str(Path(tmp) / "blog"), "--brand", "aspose-cloud", *extra_args])
+        brand_cfg = dict(opt.BRAND_CONFIG["aspose-cloud"], csv_file=str(csv_path))
+        with patch.object(opt, "LOG_DIR", str(Path(tmp) / "logs")), \
+             patch.dict(opt.BRAND_CONFIG, {"aspose-cloud": brand_cfg}), \
+             patch.object(opt, "send_to_google_sheet"), \
+             patch.object(opt.client.chat.completions, "create", new=AsyncMock(side_effect=fake_create)):
+            stats = asyncio.run(agent.main(args))
+        return stats, calls
+
+    def test_default_limit_is_three(self):
+        self.assertEqual(agent.parse_args(["--sourcepath", "x", "--brand", "aspose"]).daily_limit, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            stats, _ = self._run(tmp, self._setup(tmp))
+            self.assertEqual(stats["applied"], 3)
+            self.assertEqual(agent.count_applied_today(str(Path(tmp) / "logs")), 3)
+            # A later run the same day (another brand job, or a re-run) edits nothing more.
+            stats, calls = self._run(tmp, Path(tmp) / "aspose-cloud.csv")
+            self.assertEqual(stats["applied"], 0)
+            self.assertEqual(calls["rewrite"], 0)
+
+    def test_limit_is_shared_with_other_brands_and_ignores_other_days(self):
+        today = agent.utc_today()
+        prior = [("groupdocs-cloud", [("https://blog.groupdocs.cloud/a/", "applied", today),
+                                      ("https://blog.groupdocs.cloud/b/", "nothing_applicable", today),
+                                      ("https://blog.groupdocs.cloud/c/", "applied", "2020-01-01")])]
+        with tempfile.TemporaryDirectory() as tmp:
+            stats, _ = self._run(tmp, self._setup(tmp, prior))
+            self.assertEqual(stats["applied"], 2)  # 3 - 1 already used today by another brand
+
+    def test_manual_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats, _ = self._run(tmp, self._setup(tmp), ["--daily-limit", "5"])
+            self.assertEqual(stats["applied"], 5)
+        with tempfile.TemporaryDirectory() as tmp:
+            stats, _ = self._run(tmp, self._setup(tmp), ["--daily-limit", "1"])
+            self.assertEqual(stats["applied"], 1)
+
+    def test_rejections_do_not_use_the_limit_but_attempts_are_capped(self):
+        def always_adds_code(post):
+            return post + "\n```\nnew code\n```\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stats, calls = self._run(tmp, self._setup(tmp), ["--daily-limit", "1"], rewrite=always_adds_code)
+            self.assertEqual(stats["applied"], 0)
+            self.assertEqual(stats["rejected"], 3)  # 1 slot x 3 attempts, not all 5 rows
+            self.assertEqual(calls["rewrite"], 3)
+            self.assertEqual(agent.count_applied_today(str(Path(tmp) / "logs")), 0)
 
 
 if __name__ == "__main__":

@@ -9,11 +9,11 @@ on:
     - cron: "15 5 * * *" # Daily at 05:15 UTC, after the optimizer's window
   workflow_dispatch:
     inputs:
-      limit:
-        description: "Max posts to edit per brand in this run"
+      daily_limit_override:
+        description: "Daily limit for today, all brands together (default = 3)"
         type: choice
-        default: "5"
-        options: ["1", "2", "3", "5", "10", "20"]
+        default: "default"
+        options: ["default", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
       url:
         description: "Only process this URL (optional)"
         type: string
@@ -67,13 +67,44 @@ jobs:
             default_branch: master
 
     steps:
+      # Check out the latest branch head (not the triggering commit), so each
+      # brand job sees the enhancer logs committed by the brand jobs before it.
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Decide whether to run this brand
         id: select
+        env:
+          INPUT_DAILY_LIMIT: ${{ inputs.daily_limit_override }}
         run: |
           value="true"
+
+          # Daily limit is shared by all brands: 3 by default, 1-10 when overridden manually.
+          daily_limit=3
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${INPUT_DAILY_LIMIT:-}" ] && [ "${INPUT_DAILY_LIMIT}" != "default" ]; then
+            daily_limit="${INPUT_DAILY_LIMIT}"
+          fi
+          echo "daily_limit=${daily_limit}" >> "$GITHUB_OUTPUT"
+
+          used_today=$(python3 - <<'PY'
+          import csv
+          from datetime import datetime, timezone
+          from pathlib import Path
+          today = datetime.now(timezone.utc).date().isoformat()
+          total = 0
+          for path in Path("logs").glob("*/*_enhancer.csv"):
+              with open(path, encoding="utf-8", newline="") as f:
+                  total += sum(1 for r in csv.DictReader(f) if r.get("applied_on") == today and r.get("status") == "applied")
+          print(total)
+          PY
+          )
+          echo "Daily limit: ${daily_limit}; posts already enhanced today (UTC): ${used_today}"
+          if [ "${used_today}" -ge "${daily_limit}" ]; then
+            echo "Daily limit reached; skipping ${{ matrix.brand }}."
+            value="false"
+          fi
 
           # Skip quietly when the brand CSV has no filled-in instructions.
           if ! python3 - "${{ matrix.brand }}" <<'PY'
@@ -154,12 +185,12 @@ jobs:
           PROFESSIONALIZE_LLM_MODEL: ${{ secrets.PROFESSIONALIZE_LLM_MODEL }}
           BLOG_OPTIMIZATION_LOG_WEB_APP_URL: ${{ secrets.BLOG_OPTIMIZATION_LOG_WEB_APP_URL }}
           BLOG_OPTIMIZATION_LOG_WEB_APP_SECRET: ${{ secrets.BLOG_OPTIMIZATION_LOG_WEB_APP_SECRET }}
-          INPUT_LIMIT: ${{ inputs.limit }}
+          DAILY_LIMIT: ${{ steps.select.outputs.daily_limit }}
           INPUT_URL: ${{ inputs.url }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          extra=(--limit "${INPUT_LIMIT:-5}")
+          extra=(--daily-limit "${DAILY_LIMIT:-3}")
           if [ -n "${INPUT_URL:-}" ]; then extra+=(--url "$INPUT_URL"); fi
           if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then extra+=(--dry-run); fi
 

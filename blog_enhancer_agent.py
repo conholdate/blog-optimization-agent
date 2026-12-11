@@ -22,7 +22,7 @@ part is applied.
 
 Usage:
     python3 blog_enhancer_agent.py --sourcepath /path/to/blog-repo \
-        --brand aspose-cloud [--limit 5] [--url URL] [--dry-run]
+        --brand aspose-cloud [--daily-limit 3] [--url URL] [--dry-run]
 """
 
 import argparse
@@ -33,7 +33,7 @@ import hashlib
 import json
 import re
 import sys
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -44,6 +44,8 @@ import blog_optimizer_agent as opt
 
 INSTRUCTIONS_COLUMN = "instructions"
 INSTRUCTION_SEPARATOR = "||"
+DEFAULT_DAILY_LIMIT = 3  # posts per UTC day, all brands together
+MAX_ATTEMPTS_PER_SLOT = 3  # rejected attempts don't use the limit, so cap LLM work per run
 RECOMMENDED_ACTION_CODE = "ENHANCER"
 
 ENHANCER_LOG_FIELDS = [
@@ -154,6 +156,21 @@ def already_handled(path: Path, url: str, digest: str) -> dict | None:
         ):
             return row
     return None
+
+
+def utc_today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def count_applied_today(log_dir: str | None = None) -> int:
+    """Posts edited today (UTC) across every brand's enhancer log."""
+    today = utc_today()
+    total = 0
+    for path in Path(log_dir or opt.LOG_DIR).glob("*/*_enhancer.csv"):
+        for row in load_enhancer_log(path):
+            if row.get("applied_on") == today and row.get("status") == "applied":
+                total += 1
+    return total
 
 
 def append_enhancer_log(path: Path, record: dict) -> None:
@@ -601,7 +618,7 @@ async def main(args) -> dict:
 
     print("=" * 60)
     print("BLOG ENHANCER AGENT (manual instructions, no code changes)")
-    print(f"Brand: {args.brand}  CSV: {csv_path}  Limit: {args.limit or 'none'}"
+    print(f"Brand: {args.brand}  CSV: {csv_path}"
           f"{'  DRY RUN' if args.dry_run else ''}")
     print("=" * 60)
 
@@ -611,10 +628,19 @@ async def main(args) -> dict:
         rows = [r for r in rows if opt.normalize_optimization_url(r["url"]) == wanted]
     print(f"Rows with instructions: {len(rows)}")
 
-    processed = 0
+    used_today = count_applied_today()
+    remaining = max(args.daily_limit - used_today, 0)
+    print(f"Daily limit (all brands): {args.daily_limit}; used today: {used_today}; remaining: {remaining}")
+
+    edited = 0
+    attempts = 0
+    max_attempts = remaining * MAX_ATTEMPTS_PER_SLOT
     for row in rows:
-        if args.limit and processed >= args.limit:
-            print(f"\nLimit of {args.limit} reached; remaining rows wait for the next run.")
+        if edited >= remaining:
+            print(f"\nDaily limit of {args.daily_limit} post(s) reached; remaining rows wait for the next run.")
+            break
+        if attempts >= max_attempts:
+            print(f"\nStopped after {attempts} attempts in this run; remaining rows wait for the next run.")
             break
 
         url, instructions = row["url"], row["instructions"]
@@ -635,9 +661,11 @@ async def main(args) -> dict:
             stats["no_file"] += 1
             continue
 
-        processed += 1
+        attempts += 1
         result = await enhance_post(Path(md_file), url, instructions, stats, dry_run=args.dry_run)
         status = result["status"]
+        if status == "applied":
+            edited += 1
 
         if status == "error":
             stats["rejected"] += 1
@@ -656,7 +684,7 @@ async def main(args) -> dict:
             "slug": slug,
             "domain": domain_info["full_domain"],
             "instructions_hash": digest,
-            "applied_on": str(date.today()),
+            "applied_on": utc_today(),
             "status": status,
             "applied": " || ".join(result["applied"]),
             "skipped": " || ".join(result["skipped"]),
@@ -679,7 +707,10 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Apply manual CSV instructions to existing blog posts (never writes code).")
     parser.add_argument("--sourcepath", required=True, help="Path to the blog repository")
     parser.add_argument("--brand", required=True, choices=sorted(opt.BRAND_CONFIG))
-    parser.add_argument("--limit", type=int, default=5, help="Max posts to edit per run (0 = no limit)")
+    parser.add_argument(
+        "--daily-limit", type=int, default=DEFAULT_DAILY_LIMIT,
+        help=f"Max posts edited per UTC day across ALL brands (default {DEFAULT_DAILY_LIMIT})",
+    )
     parser.add_argument("--url", help="Only process this URL")
     parser.add_argument("--dry-run", action="store_true", help="Print the diff; write nothing")
     return parser.parse_args(argv)
