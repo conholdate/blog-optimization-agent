@@ -1,0 +1,256 @@
+name: Blog Enhancer Agent
+
+# Applies manual instructions from the `instructions` column of csv/<brand>.csv.
+# Separate from the Daily Blog Optimizer: that one skips rows with instructions.
+# Never creates or changes code; see blog_enhancer_agent.py.
+
+on:
+  schedule:
+    - cron: "15 5 * * *" # Daily at 05:15 UTC, after the optimizer's window
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max posts to edit per brand in this run"
+        type: choice
+        default: "5"
+        options: ["1", "2", "3", "5", "10", "20"]
+      url:
+        description: "Only process this URL (optional)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Dry run: print diffs, write and commit nothing"
+        type: boolean
+        default: false
+      ignore_halts:
+        description: "Ignore brand halts (config/brand_halts.json) for this run"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: blog-enhancer-agent
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    name: ${{ matrix.brand }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      max-parallel: 1 # one brand at a time so log commits never race
+      matrix:
+        include:
+          - brand: conholdate
+            repo: conholdate/conholdate-blog
+            path: conholdate-blog
+            default_branch: main
+          - brand: conholdate-cloud
+            repo: conholdate-cloud/blog.conholdate.cloud
+            path: blog.conholdate.cloud
+            default_branch: main
+          - brand: aspose
+            repo: Aspose/aspose-blog
+            path: aspose-blog
+            default_branch: master
+          - brand: aspose-cloud
+            repo: aspose-cloud/aspose-cloud-blog
+            path: aspose-cloud-blog
+            default_branch: master
+          - brand: groupdocs-cloud
+            repo: groupdocs-cloud/groupdocs-cloud-blog
+            path: groupdocs-cloud-blog
+            default_branch: master
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Decide whether to run this brand
+        id: select
+        run: |
+          value="true"
+
+          # Skip quietly when the brand CSV has no filled-in instructions.
+          if ! python3 - "${{ matrix.brand }}" <<'PY'
+          import csv, sys
+          from pathlib import Path
+          path = Path("csv") / f"{sys.argv[1]}.csv"
+          if not path.exists():
+              sys.exit(1)
+          with open(path, encoding="utf-8", newline="") as f:
+              reader = csv.DictReader(f)
+              col = next((c for c in (reader.fieldnames or []) if c and c.strip().lower() == "instructions"), None)
+              sys.exit(0 if col and any((row.get(col) or "").strip() for row in reader) else 1)
+          PY
+          then
+            echo "No rows to enhance for ${{ matrix.brand }}."
+            value="false"
+          fi
+
+          if [ "$value" = "true" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.ignore_halts }}" = "true" ]; then
+              echo "ignore_halts is set; skipping halt check."
+            else
+              set +e
+              python3 brand_halts.py check --brand "${{ matrix.brand }}"
+              status=$?
+              set -e
+              if [ "$status" -eq 10 ]; then
+                value="false"
+              elif [ "$status" -ne 0 ]; then
+                echo "Halt check failed for ${{ matrix.brand }} (exit $status)."
+                exit "$status"
+              fi
+            fi
+          fi
+
+          echo "run_this=${value}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        if: ${{ steps.select.outputs.run_this == 'true' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        if: ${{ steps.select.outputs.run_this == 'true' }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: "Preflight: verify LLM connection"
+        if: ${{ steps.select.outputs.run_this == 'true' }}
+        env:
+          PROFESSIONALIZE_API_KEY_OPTIMIZER: ${{ secrets.PROFESSIONALIZE_API_KEY_OPTIMIZER }}
+          PROFESSIONALIZE_BASE_URL: ${{ secrets.PROFESSIONALIZE_BASE_URL }}
+          PROFESSIONALIZE_LLM_MODEL: ${{ secrets.PROFESSIONALIZE_LLM_MODEL }}
+        run: python test_llm_connection.py
+
+      - name: Fetch blog content
+        if: ${{ steps.select.outputs.run_this == 'true' }}
+        env:
+          BLOG_REPOS_TOKEN: ${{ secrets.BLOG_REPOS_TOKEN }}
+        run: |
+          if [ -n "$BLOG_REPOS_TOKEN" ]; then
+            git clone --depth=1 --branch "${{ matrix.default_branch }}" \
+              https://x-access-token:${BLOG_REPOS_TOKEN}@github.com/${{ matrix.repo }} \
+              "${{ matrix.path }}"
+          else
+            git clone --depth=1 --branch "${{ matrix.default_branch }}" \
+              https://github.com/${{ matrix.repo }} \
+              "${{ matrix.path }}"
+          fi
+
+      - name: Run enhancer agent
+        if: ${{ steps.select.outputs.run_this == 'true' }}
+        env:
+          PROFESSIONALIZE_API_KEY_OPTIMIZER: ${{ secrets.PROFESSIONALIZE_API_KEY_OPTIMIZER }}
+          PROFESSIONALIZE_BASE_URL: ${{ secrets.PROFESSIONALIZE_BASE_URL }}
+          PROFESSIONALIZE_LLM_MODEL: ${{ secrets.PROFESSIONALIZE_LLM_MODEL }}
+          BLOG_OPTIMIZATION_LOG_WEB_APP_URL: ${{ secrets.BLOG_OPTIMIZATION_LOG_WEB_APP_URL }}
+          BLOG_OPTIMIZATION_LOG_WEB_APP_SECRET: ${{ secrets.BLOG_OPTIMIZATION_LOG_WEB_APP_SECRET }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_URL: ${{ inputs.url }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          extra=(--limit "${INPUT_LIMIT:-5}")
+          if [ -n "${INPUT_URL:-}" ]; then extra+=(--url "$INPUT_URL"); fi
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then extra+=(--dry-run); fi
+
+          python blog_enhancer_agent.py \
+            --brand "${{ matrix.brand }}" \
+            --sourcepath "${{ github.workspace }}/${{ matrix.path }}" \
+            "${extra[@]}"
+
+      - name: Check for changed markdown
+        id: blog_changes
+        if: ${{ steps.select.outputs.run_this == 'true' }}
+        run: |
+          if git -C "${{ matrix.path }}" status --porcelain | grep -E '\.(md|markdown)$'; then
+            echo "has_markdown_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_markdown_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Detect Hugo version
+        id: hugo_version
+        if: ${{ steps.blog_changes.outputs.has_markdown_changes == 'true' }}
+        env:
+          HUGO_VERSION: ${{ vars.HUGO_VERSION }}
+        run: |
+          version=$(python hugo_build_validator.py \
+            --sourcepath "${{ github.workspace }}/${{ matrix.path }}" \
+            --detect-version)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up matching Hugo
+        if: ${{ steps.blog_changes.outputs.has_markdown_changes == 'true' }}
+        uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: ${{ steps.hugo_version.outputs.version }}
+          extended: true
+
+      - name: Validate Hugo build
+        if: ${{ steps.blog_changes.outputs.has_markdown_changes == 'true' }}
+        timeout-minutes: 20
+        env:
+          HUGO_ENV: production
+          HUGO_ENABLEGITINFO: false
+        run: |
+          rm -rf "${{ matrix.path }}/resources/_gen" "${{ matrix.path }}/public" "${{ matrix.path }}/.hugo_build.lock"
+          python hugo_build_validator.py \
+            --brand "${{ matrix.brand }}" \
+            --sourcepath "${{ github.workspace }}/${{ matrix.path }}" \
+            --expected-version "${{ steps.hugo_version.outputs.version }}" \
+            --log-file "logs/hugo-build/${{ matrix.brand }}_enhancer_hugo_build_errors.csv"
+
+      - name: Commit enhanced posts to blog repo
+        id: push_blog
+        if: ${{ steps.blog_changes.outputs.has_markdown_changes == 'true' }}
+        env:
+          BLOG_REPOS_TOKEN: ${{ secrets.BLOG_REPOS_TOKEN }}
+        run: |
+          if [ -z "$BLOG_REPOS_TOKEN" ]; then
+            echo "BLOG_REPOS_TOKEN not set; skipping push."
+            echo "push_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'resources/_gen/\npublic/\n.hugo_build.lock\n' >> "${{ matrix.path }}/.git/info/exclude"
+          git -C "${{ matrix.path }}" config user.name "Farhan Raza"
+          git -C "${{ matrix.path }}" config user.email "farhan.raza@aspose.com"
+          git -C "${{ matrix.path }}" add -A
+          if git -C "${{ matrix.path }}" diff --cached --quiet; then
+            echo "push_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git -C "${{ matrix.path }}" commit -m "Enhance blog posts (manual instructions)"
+          git -C "${{ matrix.path }}" pull --rebase origin "${{ matrix.default_branch }}"
+          git -C "${{ matrix.path }}" push origin "HEAD:${{ matrix.default_branch }}"
+          echo "push_ok=true" >> "$GITHUB_OUTPUT"
+
+      # Logs are committed when posts were pushed, and also when every
+      # instruction for a post was out of scope (so it isn't re-checked daily).
+      - name: Commit enhancer logs
+        if: ${{ steps.select.outputs.run_this == 'true' && inputs.dry_run != true && (steps.push_blog.outputs.push_ok == 'true' || steps.blog_changes.outputs.has_markdown_changes == 'false') }}
+        run: |
+          if ! git status --porcelain logs | grep -q .; then
+            echo "No log changes."
+            exit 0
+          fi
+          git config user.name "Farhan Raza"
+          git config user.email "farhan.raza@aspose.com"
+          git add logs
+          git commit -m "Update enhancer logs (${{ matrix.brand }})"
+          for i in 1 2 3; do
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then exit 0; fi
+            sleep 3
+          done
+          echo "Failed to push log updates after retries."
+          exit 1
