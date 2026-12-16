@@ -261,6 +261,100 @@ class EndToEndTests(unittest.TestCase):
                              (Path(tmp) / "logs" / "aspose-cloud" / "blog_aspose_cloud_enhancer.csv").exists())
 
 
+CROP_POST = """---
+title: "Crop Image in Java. Crop Photo Online"
+description: "Crop images with Java."
+date: Thu, 27 Oct 2022 18:00:07 +0000
+lastmod: 2022-10-27
+url: /imaging/crop-image-in-java/
+---
+On a daily basis we capture images. In this article we show how to crop an image.
+
+*   [Image Crop API](#Image-Crop-API)
+*   [Crop Image using Java](#Crop-Image-using-Java)
+
+## Image Crop API {#Image-Crop-API}
+
+Use `ImagingApi` with `createCroppedImage`.
+
+## Crop Image using Java {#Crop-Image-using-Java}
+
+```
+ImagingApi api = new ImagingApi(clientSecret, clientId);
+api.createCroppedImage(new CreateCroppedImageRequest(stream, 30, 40, 100, 150, "png", null));
+```
+"""
+
+
+class QualityTests(unittest.TestCase):
+    """Problems seen in the first real dry run (crop-image-in-java, image-pdf-to-searchable-pdf)."""
+
+    def test_keyword_stuffing_and_meta_headings_are_caught(self):
+        bad = CROP_POST.replace(
+            'title: "Crop Image in Java. Crop Photo Online"',
+            'title: "crop image java – Crop Image in Java. Crop Photo Online"',
+        ).replace(
+            "*   [Image Crop API]", "## crop image java\n\n*   [Image Crop API]"
+        ).replace(
+            "## Crop Image using Java {#Crop-Image-using-Java}",
+            "### Missing procedural details\nAuthenticate first, then send the request.\n\n"
+            "## Crop Image using Java {#Crop-Image-using-Java}",
+        )
+        problems = "\n".join(agent.quality_problems(CROP_POST, bad))
+        self.assertIn("title starts in lowercase", problems)
+        self.assertIn("all lowercase", problems)
+        self.assertIn("no new content of its own", problems)  # heading placed on top of the existing TOC
+        self.assertIn("describes the edit", problems)
+
+    def test_invented_identifiers_and_versions_are_caught(self):
+        bad = CROP_POST.replace(
+            "## Crop Image using Java",
+            "## How Cropping Works\n\nCall `putSearchableDocument` on .NET 6.0 and set `preserveMetadata`.\n\n"
+            "## Crop Image using Java",
+        )
+        problems = "\n".join(agent.quality_problems(CROP_POST, bad))
+        self.assertIn("putSearchableDocument", problems)
+        self.assertIn("preserveMetadata", problems)
+        self.assertIn("6.0", problems)
+
+    def test_good_rewrite_passes(self):
+        good = CROP_POST.replace(
+            'title: "Crop Image in Java. Crop Photo Online"', 'title: "Crop an Image in Java | Crop Photos Online"'
+        ).replace(
+            "## Image Crop API {#Image-Crop-API}",
+            "## How to Crop an Image in Java\n\nCreate an `ImagingApi` client, then call `createCroppedImage` "
+            "with the crop rectangle and output format.\n\n## Image Crop API {#Image-Crop-API}",
+        )
+        self.assertEqual(agent.quality_problems(CROP_POST, good), [])
+
+    def test_code_is_shown_to_the_model_as_read_only_reference(self):
+        _, _, body = agent.split_front_matter(CROP_POST)
+        masked, originals = agent.mask_protected(body)
+        prompt = agent.build_rewrite_prompt(masked, ["Add a how-to section"], "2022-10-27", originals=originals)
+        self.assertIn("createCroppedImage(new CreateCroppedImageRequest", prompt)
+        self.assertIn("READ-ONLY", prompt)
+        self.assertNotIn("```", prompt.split("ORIGINAL POST:")[1])  # the post itself stays masked
+
+    def test_rejected_rewrite_is_retried_with_feedback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            md, csv_path = EndToEndTests()._setup_repo(tmp)
+            prompts = []
+
+            def first_bad_then_good(prompt):
+                prompts.append(prompt)
+                post = EndToEndTests._masked_post(prompt)
+                if len(prompts) == 1:
+                    return post.replace("## Installation", "## prerequisites\n\n- .NET 6.0\n\n## Installation")
+                return post.replace("## Installation", "## Prerequisites\n\n- A supported .NET version\n\n## Installation")
+
+            stats = EndToEndTests()._run(tmp, csv_path, first_bad_then_good)
+            self.assertEqual(stats["applied"], 1)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("PREVIOUS ATTEMPT WAS REJECTED", prompts[1])
+            self.assertIn("6.0", prompts[1])
+            self.assertIn("## Prerequisites", md.read_text(encoding="utf-8"))
+
+
 class DailyLimitTests(unittest.TestCase):
     """The daily limit is shared by all brands and counts only posts actually edited."""
 
@@ -341,7 +435,7 @@ class DailyLimitTests(unittest.TestCase):
             stats, calls = self._run(tmp, self._setup(tmp), ["--daily-limit", "1"], rewrite=always_adds_code)
             self.assertEqual(stats["applied"], 0)
             self.assertEqual(stats["rejected"], 3)  # 1 slot x 3 attempts, not all 5 rows
-            self.assertEqual(calls["rewrite"], 3)
+            self.assertEqual(calls["rewrite"], 6)  # each rejected post gets one retry
             self.assertEqual(agent.count_applied_today(str(Path(tmp) / "logs")), 0)
 
 

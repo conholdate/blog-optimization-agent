@@ -67,6 +67,7 @@ PROTECTED_FRONT_MATTER_KEYS = {
 
 LLM_TIMEOUT_SECONDS = 180.0
 LLM_MAX_TOKENS = 12000
+REWRITE_ATTEMPTS = 2  # first try + one retry with the rejection reasons
 MIN_BODY_LENGTH_RATIO = 0.85  # guards against a truncated rewrite
 
 PLACEHOLDER_FMT = "@@PROTECTED_{n}@@"
@@ -355,6 +356,72 @@ def validate_enhanced_post(original: str, enhanced: str) -> list[str]:
     return problems
 
 
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*(\{#[^}]*\})?\s*$")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_VERSION_RE = re.compile(r"(?<![\w.])\d+\.\d+(?:\.\d+)*(?![\w.])")
+# Headings that describe the edit instead of the content ("Missing steps", "New angle").
+_META_HEADING_RE = re.compile(
+    r"\b(missing|new angle|instructions?|(as )?requested|additional (details|info|information|steps)|extra (details|info|section))\b",
+    re.IGNORECASE,
+)
+
+
+def _headings(body: str) -> list[tuple[int, str]]:
+    found = []
+    for i, line in enumerate(body.splitlines()):
+        m = _HEADING_RE.match(line)
+        if m:
+            found.append((i, m.group(2).strip()))
+    return found
+
+
+def quality_problems(original: str, enhanced: str) -> list[str]:
+    """
+    Writing problems seen in practice: literal keyword stuffing, headings that
+    name the edit, empty new sections, and details the model made up.
+    """
+    problems = []
+    orig_meta, _, orig_body = split_front_matter(original)
+    new_meta, _, new_body = split_front_matter(enhanced)
+    orig_meta, new_meta = orig_meta or {}, new_meta or {}
+
+    title = str(new_meta.get("title") or "")
+    if title and title != str(orig_meta.get("title") or "") and title[:1].islower():
+        problems.append(f"title starts in lowercase (looks like a pasted search query): {title!r}")
+
+    orig_lines = {line.strip() for line in orig_body.splitlines() if line.strip()}
+    orig_heading_texts = {text.lower() for _, text in _headings(orig_body)}
+    new_lines = new_body.splitlines()
+    headings = _headings(new_body)
+    for idx, (line_no, text) in enumerate(headings):
+        if text.lower() in orig_heading_texts:
+            continue
+        letters = [c for c in text if c.isalpha()]
+        if letters and text == text.lower():
+            problems.append(f"new heading is all lowercase (looks like a pasted search query): {text!r}")
+        if _META_HEADING_RE.search(text):
+            problems.append(f"new heading describes the edit instead of the content: {text!r}")
+        end = headings[idx + 1][0] if idx + 1 < len(headings) else len(new_lines)
+        section = [l.strip() for l in new_lines[line_no + 1:end] if l.strip()]
+        if not any(l not in orig_lines and not PLACEHOLDER_RE.fullmatch(l) for l in section):
+            problems.append(f"new heading has no new content of its own: {text!r}")
+
+    # Identifiers and version numbers in new prose must already exist in the post (code included).
+    original_text = original
+    added_text = "\n".join(l for l in new_lines if l.strip() and l.strip() not in orig_lines)
+    added_text += "\n" + "\n".join(
+        str(new_meta.get(k) or "") for k in ("title", "seoTitle", "description", "summary")
+        if str(new_meta.get(k) or "") != str(orig_meta.get(k) or "")
+    )
+    invented = sorted({t for t in _INLINE_CODE_RE.findall(added_text) if t not in original_text})
+    if invented:
+        problems.append(f"names in backticks that appear nowhere in the post or its code: {invented}")
+    versions = sorted({v for v in _VERSION_RE.findall(added_text) if v not in original_text})
+    if versions:
+        problems.append(f"version numbers that appear nowhere in the post or its code: {versions}")
+    return problems
+
+
 # ----------------------------------------------------------------------------
 # Prompts
 # ----------------------------------------------------------------------------
@@ -408,10 +475,26 @@ REWRITE_SYSTEM = """You are a careful technical editor for a Hugo blog. You MUST
 6. Return the complete markdown file starting with --- and nothing else"""
 
 
-def build_rewrite_prompt(masked_content: str, tasks: list[str], current_lastmod: str) -> str:
-    numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(tasks, 1))
-    return f"""Apply the editor's tasks below to this blog post.
+def build_reference_block(originals: list[str]) -> str:
+    """Protected segments shown read-only, so new prose can describe the code accurately."""
+    if not originals:
+        return "(none)"
+    return "\n\n".join(f"[@@PROTECTED_{n}@@]\n{segment}" for n, segment in enumerate(originals, 1))
 
+
+def build_rewrite_prompt(masked_content: str, tasks: list[str], current_lastmod: str,
+                         originals: list[str] | None = None, feedback: list[str] | None = None) -> str:
+    numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(tasks, 1))
+    feedback_block = ""
+    if feedback:
+        issues = "\n".join(f"- {item}" for item in feedback)
+        feedback_block = f"""
+YOUR PREVIOUS ATTEMPT WAS REJECTED FOR THESE REASONS. Start again from the
+original post and avoid every one of them:
+{issues}
+"""
+    return f"""Apply the editor's tasks below to this blog post.
+{feedback_block}
 WHAT YOU MAY DO:
 - Add new sections, subsections, paragraphs or lists when a task asks for it
   (for example a Prerequisites subsection, an FAQ section, or a section that
@@ -433,8 +516,26 @@ WHAT YOU MUST NOT DO:
 - Do not add emojis or icons.
 - Do not wrap the output in code fences.
 
+HOW TO WRITE:
+- When a task names a search phrase (for example "crop image java"), work it in
+  as natural, correctly capitalised English ("Crop an Image in Java"). Never
+  paste the raw phrase into a title or heading, and never prefix it to a title.
+- Every heading must describe its content to a reader. Never name the edit
+  itself ("Missing steps", "Additional details", "New angle", "As requested").
+- Every new heading needs its own new paragraphs, steps or list items under
+  it. Do not put a new heading on top of existing content.
+- One section may cover several tasks; don't add near-duplicate sections.
+- Only state facts the post or its code (below) supports: method names,
+  parameters, options, package names and version numbers. If the post doesn't
+  say something (e.g. the exact .NET version), don't invent it; describe it
+  generally instead ("a supported .NET version").
+
 EDITOR TASKS:
 {numbered}
+
+READ-ONLY CODE AND SHORTCODES (for reference only; never copy or change them,
+the post keeps them as @@PROTECTED_n@@ lines):
+{build_reference_block(originals or [])}
 
 ORIGINAL POST:
 {masked_content}
@@ -518,6 +619,24 @@ def parse_triage(raw: str, count: int) -> list[dict] | None:
 # ----------------------------------------------------------------------------
 # One post
 # ----------------------------------------------------------------------------
+def check_rewrite(output: str, masked_content: str, originals: list[str], content: str):
+    """Clean, check for new code, restore protected blocks, validate. Returns (final, problems)."""
+    cleaned = opt.clean_optimized_content(output, masked_content)
+    new_code = find_new_code(split_front_matter(cleaned)[2] or cleaned)
+    if new_code:
+        return None, new_code
+
+    restored, restore_problems = restore_protected(cleaned, originals)
+    if restored is None:
+        return None, restore_problems
+
+    sanitized, _ = opt.sanitize_yaml_front_matter(restored)
+    problems = validate_enhanced_post(content, sanitized) + quality_problems(content, sanitized)
+    if problems:
+        return None, problems
+    return sanitized.rstrip("\n") + "\n", []
+
+
 async def enhance_post(md_file: Path, url: str, instructions: list[str], stats: dict, dry_run: bool = False) -> dict:
     """Apply instructions to one post. Returns a result dict with status and details."""
     result = {"status": "error", "applied": [], "skipped": [], "problems": []}
@@ -567,32 +686,28 @@ async def enhance_post(md_file: Path, url: str, instructions: list[str], stats: 
         result["status"] = "nothing_applicable"
         return result
 
-    # 2. Rewrite with code masked out.
-    prompt = build_rewrite_prompt(masked_content, tasks, str(meta.get("lastmod", "")))
-    output = await call_llm(REWRITE_SYSTEM, prompt, LLM_MAX_TOKENS, stats)
-    if not output:
-        result["problems"].append("no usable LLM response")
+    # 2. Rewrite with code masked out; one retry with the problems as feedback.
+    final = None
+    feedback: list[str] = []
+    for attempt in range(1, REWRITE_ATTEMPTS + 1):
+        prompt = build_rewrite_prompt(masked_content, tasks, str(meta.get("lastmod", "")),
+                                      originals=originals, feedback=feedback)
+        output = await call_llm(REWRITE_SYSTEM, prompt, LLM_MAX_TOKENS, stats)
+        if not output:
+            result["problems"] = ["no usable LLM response"]
+            return result
+        final, problems = check_rewrite(output, masked_content, originals, content)
+        if final is not None:
+            break
+        print(f"  Rewrite attempt {attempt}/{REWRITE_ATTEMPTS} rejected:")
+        for problem in problems:
+            print(f"    - {problem}")
+        feedback = problems
+        result["problems"] = problems
+    if final is None:
         return result
+    result["problems"] = []
 
-    # 3. Clean, check for new code, restore protected blocks, validate.
-    cleaned = opt.clean_optimized_content(output, masked_content)
-    new_code = find_new_code(split_front_matter(cleaned)[2] or cleaned)
-    if new_code:
-        result["problems"].extend(new_code)
-        return result
-
-    restored, restore_problems = restore_protected(cleaned, originals)
-    if restored is None:
-        result["problems"].extend(restore_problems)
-        return result
-
-    sanitized, _ = opt.sanitize_yaml_front_matter(restored)
-    problems = validate_enhanced_post(content, sanitized)
-    if problems:
-        result["problems"].extend(problems)
-        return result
-
-    final = sanitized.rstrip("\n") + "\n"
     if dry_run:
         diff = difflib.unified_diff(
             original_content.splitlines(), final.splitlines(),
