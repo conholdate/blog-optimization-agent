@@ -1,0 +1,2 @@
+url,slug,domain,instructions_hash,applied_on,status,applied,skipped
+https://blog.groupdocs.cloud/conversion/zip-to-jpg-online/,zip-to-jpg-online,blog.groupdocs.cloud,4b8df232600d,2026-12-17,applied,"Add a new FAQ subsection containing 3‑4 additional questions that are commonly searched for regarding ZIP to JPG conversion, with concise answers.","Update outdated content: current SDK version, method names and code, and remove anything deprecated. (reason: Updating SDK version, method names, and code requires modifying code snippets, which is not allowed.)"
